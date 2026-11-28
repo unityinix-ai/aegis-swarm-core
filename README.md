@@ -29,7 +29,7 @@ bound to the exact request, so nothing executes without passing the check.
 | `aegis_swarm_core/audit_chain.py` | `AuditChain` + `verify_chain()` — SHA-256 hash-chained JSONL log, tamper-evident |
 | `aegis_swarm_core/swarm.py` | 5 persona nodes (Scout, Strategist, Enforcer, Coordinator, Reflector), all gated |
 | `aegis_swarm_core/heartbeat.py` | `CageWatch` — heartbeat watchtower: liveness, alignment, tamper tripwires |
-| `tests/` | 55 tests incl. adversarial battery; `test_old_code.py` proves the old monitor failed |
+| `tests/` | 76 tests incl. adversarial battery + hardening regressions (`test_policy_hardening.py`); `test_old_code.py` proves the old monitor failed |
 | `run_tests.py` | One command: `python3 run_tests.py` |
 | `enclave.yaml` / `echo-twin.yaml` | Design specs (unchanged from prior release — specs, not deployments) |
 | `UNIFIED.md` | Architecture of the rebuilt system |
@@ -40,7 +40,7 @@ bound to the exact request, so nothing executes without passing the check.
 
 ```bash
 cd ~/workspace/product/aegis-swarm-core-audit
-python3 run_tests.py   # 55 tests, all must pass
+python3 run_tests.py   # 76 tests, all must pass
 python3 soul.py        # live demo: 5 nodes clean, 9 attacks blocked, chain verified
 ls audit/              # swarm_audit.jsonl — every gate decision, hash-chained
 ```

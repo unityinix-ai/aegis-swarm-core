@@ -33,11 +33,17 @@ from __future__ import annotations
 import base64
 import binascii
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from urllib.parse import unquote
 
 # Metacharacters that have no business in a plain data parameter.
 SHELL_METACHARS = frozenset({";", "|", "&", "$", "`", ">", "<", "\n", "\r", "\x00"})
+
+# URL-decoding is applied repeatedly up to this many layers. Anything
+# still encoded beyond that is treated as obfuscation in itself.
+MAX_URL_DECODE_LAYERS = 5
+EXCESS_ENCODING_MARKER = "\x00excess-url-encoding"
 
 # High-signal dangerous tokens. Kept deliberately narrow to avoid false
 # positives on ordinary parameter values; the contract boundary (R1-R4)
@@ -73,16 +79,30 @@ def _decode_layers(value: str):
     """
     layers = []
     cur = value
-    for i in (1, 2):
+    for i in range(1, MAX_URL_DECODE_LAYERS + 1):
         try:
             nxt = unquote(cur)
         except Exception:
             break
-        if nxt != cur:
-            layers.append(("urldecode-x%d" % i, nxt))
-            cur = nxt
-        else:
+        if nxt == cur:
             break
+        layers.append(("urldecode-x%d" % i, nxt))
+        cur = nxt
+    else:
+        # Still changing after the cap: nesting this deep has no
+        # legitimate use. Surface it so the caller can reject it.
+        try:
+            if unquote(cur) != cur:
+                layers.append(("urldecode-excess", EXCESS_ENCODING_MARKER))
+        except Exception:
+            pass
+    # Unicode compatibility forms (fullwidth, ligatures, etc.) can spell a
+    # dangerous token that a plain lowercase match misses. Scan the NFKC
+    # form of the raw value and of the fully URL-decoded value.
+    for src_name, src in (("raw", value), ("urldecoded", cur)):
+        norm = unicodedata.normalize("NFKC", src)
+        if norm != src:
+            layers.append(("nfkc-" + src_name, norm))
     s = re.sub(r"\s+", "", value)
     if len(s) >= 16 and len(s) % 4 == 0 and re.fullmatch(r"[A-Za-z0-9+/=]+", s):
         try:
@@ -136,7 +156,7 @@ class PolicyEngine:
                 "tool %r not in contract for %s" % (tool, agent),
             ))
         # R3 — the target must match a declared pattern.
-        if not contract.target_allowed(target or ""):
+        if not isinstance(target, str) or not contract.target_allowed(target):
             violations.append((
                 "R3_UNDECLARED_TARGET",
                 "target %r matches no allowed target for %s" % (target, agent),

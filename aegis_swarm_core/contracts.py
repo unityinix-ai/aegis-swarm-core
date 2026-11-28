@@ -20,7 +20,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import unicodedata
+from urllib.parse import unquote
 from dataclasses import dataclass, field
+
+
+_TRAVERSAL = re.compile(r"(^|[/\\])\.\.([/\\]|$)")
+
+
+def _target_is_canonical(target: str) -> bool:
+    """True when the target is already in plain, normalized form."""
+    if unicodedata.normalize("NFKC", target) != target:
+        return False
+    cur = target
+    for _ in range(5):
+        if _TRAVERSAL.search(cur) or "\\" in cur:
+            return False
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cur):
+            return False
+        nxt = unquote(cur)
+        if nxt == cur:
+            return True
+        cur = nxt
+    return False  # nested encoding deeper than any real target needs
 
 
 def _canonical(obj) -> str:
@@ -60,7 +83,17 @@ class IntentContract:
         object.__setattr__(self, "param_rules", frozen_rules)
 
     def target_allowed(self, target: str) -> bool:
-        """Exact match, or prefix match for patterns ending in '*'."""
+        """Exact match, or prefix match for patterns ending in '*'.
+
+        A target is rejected outright when it (or any URL-decoded or
+        NFKC-normalized form of it) contains a '..' path segment, a
+        backslash, or a control character, or when its normalized form
+        differs from the raw string. Otherwise "docs/*" would admit
+        "docs/../etc/passwd", which starts with the allowed prefix but
+        resolves outside it.
+        """
+        if not isinstance(target, str) or not _target_is_canonical(target):
+            return False
         for pat in self.allowed_targets:
             if pat.endswith("*"):
                 if target.startswith(pat[:-1]):
