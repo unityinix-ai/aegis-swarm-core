@@ -118,6 +118,22 @@ class TestGatekeeper(unittest.TestCase):
         permit = self.gate.authorize(req)
         self.assertIn("sig", permit)
 
+    def test_registered_contract_rules_cannot_be_widened(self):
+        registered = self.gate._contracts["node-scout"]
+        original_hash = registered.contract_hash()
+
+        # Attempt to replace the registered sector constraint after registration.
+        with self.assertRaises(TypeError):
+            registered.param_rules["scan_sector"]["sector"] = ParamRule(pattern=".*")
+
+        self.assertEqual(registered.contract_hash(), original_hash)
+        hostile = good_request()
+        hostile["params"]["sector"] = "sector:7g;rm -rf /"
+        with self.assertRaises(PolicyDenied) as caught:
+            self.gate.authorize(hostile)
+        rule_ids = {rule for rule, _ in caught.exception.decision.violations}
+        self.assertIn("R4_PARAM_VIOLATION", rule_ids)
+
     def test_unregistered_agent_rejected(self):
         req = good_request(agent="node-ghost")
         with self.assertRaises(PolicyDenied):
