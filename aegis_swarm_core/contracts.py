@@ -1,26 +1,10 @@
-"""Intent contracts — the structured declaration of what an agent may do.
-
-The core architectural finding of the rebuild: free-text "intent" strings
-cannot be enforced. The old monitor compared two English sentences with a
-substring check, which is why it was bypassable. The honest mechanism is to
-make intent a STRUCTURED, IMMUTABLE object — a contract — and gate every
-action against it before anything executes.
-
-A contract declares, per agent:
-  - allowed_actions : canonical action names (exact, case-sensitive)
-  - allowed_tools   : canonical tool names the agent may invoke
-  - allowed_targets : exact target names or prefix patterns ending in "*"
-  - param_rules     : per-action, per-parameter constraints
-  - max_calls       : budget of authorized calls per session
-
-Contracts are frozen dataclasses. Once registered with a Gatekeeper they
-cannot be widened — a re-registration attempt is rejected and logged.
-"""
+"""Intent contracts — immutable declarations of agent permissions."""
 from __future__ import annotations
 
 import hashlib
 import json
 from dataclasses import dataclass, field
+from types import MappingProxyType
 
 
 def _canonical(obj) -> str:
@@ -46,18 +30,25 @@ class IntentContract:
     max_calls: int = 1000
 
     def __post_init__(self):
-        # Normalize containers into immutable forms so the contract
-        # cannot be mutated after construction, even by its owner.
+        """Defensively copy and recursively freeze all permission containers.
+
+        A frozen dataclass only prevents attribute reassignment; it does not
+        freeze dictionaries stored in its fields. MappingProxyType closes
+        that nested-mutation gap. ParamRule is itself a frozen dataclass.
+        """
         object.__setattr__(self, "allowed_actions", frozenset(self.allowed_actions))
         object.__setattr__(self, "allowed_tools", frozenset(self.allowed_tools))
         object.__setattr__(self, "allowed_targets", tuple(self.allowed_targets))
+
         frozen_rules = {}
         for action, rules in dict(self.param_rules).items():
-            frozen_rules[action] = {
-                name: (rule if isinstance(rule, ParamRule) else ParamRule(**rule))
-                for name, rule in dict(rules).items()
-            }
-        object.__setattr__(self, "param_rules", frozen_rules)
+            frozen_inner = {}
+            for name, rule in dict(rules).items():
+                if not isinstance(rule, ParamRule):
+                    rule = ParamRule(**dict(rule))
+                frozen_inner[name] = rule
+            frozen_rules[action] = MappingProxyType(frozen_inner)
+        object.__setattr__(self, "param_rules", MappingProxyType(frozen_rules))
 
     def target_allowed(self, target: str) -> bool:
         """Exact match, or prefix match for patterns ending in '*'."""
@@ -70,7 +61,7 @@ class IntentContract:
         return False
 
     def contract_hash(self) -> str:
-        """Stable fingerprint of the contract; logged at registration."""
+        """Stable fingerprint of the complete, immutable contract."""
         doc = {
             "agent_id": self.agent_id,
             "allowed_actions": sorted(self.allowed_actions),
