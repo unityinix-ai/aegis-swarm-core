@@ -1,4 +1,4 @@
-"""Contract tests: immutability, stable hashing, target patterns."""
+"""Contract tests: deep immutability, defensive copying, hashing, targets."""
 import unittest
 from dataclasses import FrozenInstanceError
 
@@ -27,7 +27,28 @@ class TestContracts(unittest.TestCase):
     def test_frozen_sets_cannot_gain_actions(self):
         c = sample_contract()
         with self.assertRaises(AttributeError):
-            c.allowed_actions.add("delete_everything")  # frozenset has no add
+            c.allowed_actions.add("delete_everything")
+
+    def test_nested_parameter_maps_are_immutable(self):
+        c = sample_contract()
+        with self.assertRaises(TypeError):
+            c.param_rules["read_report"]["name"] = ParamRule(pattern=".*")
+        with self.assertRaises(TypeError):
+            c.param_rules["delete_everything"] = {}
+
+    def test_input_mappings_are_defensively_copied(self):
+        source_rules = {"read_report": {"name": {"max_len": 12}}}
+        c = IntentContract(agent_id="node-copy", param_rules=source_rules)
+        before = c.contract_hash()
+
+        source_rules["read_report"]["name"]["max_len"] = 999
+        source_rules["read_report"]["extra"] = {"pattern": ".*"}
+        source_rules["new_action"] = {}
+
+        self.assertEqual(c.param_rules["read_report"]["name"].max_len, 12)
+        self.assertNotIn("extra", c.param_rules["read_report"])
+        self.assertNotIn("new_action", c.param_rules)
+        self.assertEqual(c.contract_hash(), before)
 
     def test_hash_stable(self):
         self.assertEqual(sample_contract().contract_hash(),
