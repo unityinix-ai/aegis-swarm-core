@@ -36,6 +36,14 @@ class AnchorWitness:
         self.public_key: Ed25519PublicKey = self._sk.public_key()
         self.anchors = []
 
+    def sign_value(self, value: dict) -> dict:
+        return {"value": value,
+                "sig": self._sk.sign(_canon(value).encode()).hex()}
+
+    def verify_value(self, rec: dict):
+        self.public_key.verify(bytes.fromhex(str(rec.get("sig", ""))),
+                               _canon(rec["value"]).encode())
+
     def anchor(self, audit_path: str) -> dict:
         with open(audit_path, encoding="utf-8") as f:
             lines = [ln for ln in f if ln.strip()]
