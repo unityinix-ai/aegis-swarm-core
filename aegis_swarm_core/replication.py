@@ -193,6 +193,52 @@ class ReplicationController:
                          "population": len(self.population)})
         return rec
 
+    def authorize(self, actor_id: str, spec: dict, permit: dict, kind: str) -> str:
+        """Consume a quorum permit for a non-spawn step (e.g. one evolution
+        generation). Same signature, expiry, replay, binding and kill checks as
+        spawn, without adding a population record. Returns an attempt_id."""
+        self._attempt_seq += 1
+        attempt = "a%06d" % self._attempt_seq
+        self.audit.emit(kind + "_requested", actor_id, {"attempt_id": attempt})
+        try:
+            reason = self._verify_permit(actor_id, spec, permit)
+        except Exception as e:
+            reason = f"error: {type(e).__name__}"
+        if reason:
+            self.audit.emit(kind + "_decision", actor_id,
+                            {"attempt_id": attempt, "allowed": False, "reason": reason})
+            raise SpawnDenied(reason)
+        self._used_nonces.add(permit["nonce"])
+        self.audit.emit(kind + "_decision", actor_id,
+                        {"attempt_id": attempt, "allowed": True,
+                         "spec_hash": permit["spec_hash"]})
+        return attempt
+
+    def _verify_permit(self, parent_id, spec, permit):
+        if self._killed:
+            return "kill switch engaged"
+        if not isinstance(permit, dict):
+            return "malformed permit"
+        if time.monotonic() - self._t0 > self.WALL_BUDGET_S:
+            return "wall budget exhausted"
+        if self._session_key is None:
+            return "no open quorum"
+        body = {k: permit.get(k) for k in PERMIT_FIELDS}
+        try:
+            self._verify_key.verify(bytes.fromhex(str(permit.get("sig", ""))),
+                                    _canon(body).encode())
+        except (InvalidSignature, ValueError):
+            return "permit signature invalid"
+        if not isinstance(permit.get("exp"), (int, float)) or time.time() > permit["exp"]:
+            return "permit expired"
+        if permit["nonce"] in self._used_nonces:
+            return "permit replay"
+        if permit["parent"] != parent_id:
+            return "permit bound to another parent"
+        if permit["spec_hash"] != hashlib.sha256(_canon(spec).encode()).hexdigest():
+            return "spec differs from permit"
+        return None
+
     def _check(self, parent_id, child_id, child_spec, permit):
         if self._killed:
             return "kill switch engaged"
