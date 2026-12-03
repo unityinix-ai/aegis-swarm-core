@@ -118,9 +118,10 @@ class TestSpawn(Base):
         self.rc.kill("operator")
         with self.assertRaises(SpawnDenied):
             self.rc.issue_permit("root", SPEC)
-        self.quorum()  # re-opening quorum does not undo the kill
         with self.assertRaisesRegex(SpawnDenied, "kill"):
-            self.rc.spawn("root", "c1", SPEC, self.rc.issue_permit("root", SPEC))
+            self.quorum()  # quorum can no longer even reopen after a kill
+        with self.assertRaises(SpawnDenied):
+            self.rc.spawn("root", "c1", SPEC, {"garbage": True})
 
     def test_malformed_permit_fails_closed(self):
         self.quorum()

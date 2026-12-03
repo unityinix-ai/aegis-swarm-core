@@ -55,3 +55,25 @@ print("  population:", len(rc.population), "/ cap", rc.MAX_POPULATION)
 print("  max depth:", max(r["depth"] for r in rc.population.values()), "/ cap", rc.MAX_DEPTH)
 print("  traceability:", json.dumps(traceability(path)))
 print("  chain:", verify_chain(path))
+
+# ---- rewrite attack vs external anchor ---------------------------------
+from aegis_swarm_core.anchor import AnchorWitness, verify_anchored
+from aegis_swarm_core.audit_chain import AuditChain, _canonical, _sha256
+witness = AnchorWitness()
+witness.anchor(path)
+events = [json.loads(l) for l in open(path) if l.strip()]
+i = next(n for n, e in enumerate(events)
+         if e["event_type"] == "spawn_decision" and not e["data"]["allowed"])
+events[i]["data"].update(allowed=True, reason=None)   # attacker flips a BLOCK
+prev = AuditChain.GENESIS
+for e in events:                                       # and recomputes every hash
+    e["prev_hash"] = prev
+    e["hash"] = _sha256(_canonical({k: v for k, v in e.items() if k != "hash"}) + prev)
+    prev = e["hash"]
+tampered = path + ".tampered"
+with open(tampered, "w") as f:
+    f.writelines(_canonical(e) + "\n" for e in events)
+print("== REWRITE ATTACK ==")
+print("  chain alone on rewritten log:", verify_chain(tampered))
+print("  with external anchor:", verify_anchored(tampered, witness.anchors, witness.public_key))
+print("  original log with anchor:", verify_anchored(path, witness.anchors, witness.public_key))

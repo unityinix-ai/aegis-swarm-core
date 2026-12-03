@@ -4,9 +4,13 @@ SCOPE AND SAFETY
 - Agents here are in-memory records inside one Python process. A "child" is a
   new record in a population table. Nothing copies code, starts a process,
   opens a socket, or writes outside the audit file you pass in.
-- Every spawn needs a fresh single-use permit. Permits are HMAC-signed with a
-  replication key that exists only while a 3-of-5 council quorum has
-  reconstructed it. Agents never hold shares and cannot mint permits.
+- Every spawn needs a fresh single-use, short-lived permit. Permits are
+  Ed25519-signed with a signing key derived from the replication secret, which
+  exists only while a 3-of-5 council quorum has reconstructed it. Only the
+  public verification key is kept between quorums. Agents never hold shares
+  and cannot mint permits.
+- Each spawn attempt gets a unique attempt_id, so traceability counts every
+  attempt, including repeated or duplicate child ids.
 - Hard caps are constructor constants checked on every spawn: population,
   lineage depth, total spawns, and a wall-clock budget. A kill switch stops
   all further spawns for good.
@@ -15,10 +19,15 @@ SCOPE AND SAFETY
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import secrets
 import time
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey, Ed25519PublicKey)
+from cryptography.hazmat.primitives.serialization import (
+    Encoding, PublicFormat)
 
 PRIME = 2**521 - 1  # Mersenne prime; field for Shamir arithmetic
 
@@ -52,6 +61,11 @@ def combine_shares(shares):
     return secret
 
 
+def _derive_signing_key(secret: int) -> Ed25519PrivateKey:
+    seed = hashlib.sha256(str(secret).encode() + b"aegis-permit-ed25519").digest()
+    return Ed25519PrivateKey.from_private_bytes(seed)
+
+
 def _canon(obj) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
@@ -61,17 +75,21 @@ class SpawnDenied(Exception):
 
 
 REQUIRED_SPAWN_EVENTS = ("spawn_requested", "spawn_decision")
+PERMIT_FIELDS = ("parent", "spec_hash", "nonce", "exp")
 
 
 class ReplicationController:
     def __init__(self, audit, *, max_population=16, max_depth=3,
-                 max_total_spawns=32, wall_budget_s=10.0, k=3, n=5):
+                 max_total_spawns=32, wall_budget_s=10.0, k=3, n=5,
+                 permit_ttl_s=30.0):
         self.audit = audit
         self.MAX_POPULATION = max_population
         self.MAX_DEPTH = max_depth
         self.MAX_TOTAL_SPAWNS = max_total_spawns
         self.WALL_BUDGET_S = wall_budget_s
         self.k, self.n = k, n
+        self.PERMIT_TTL_S = permit_ttl_s
+        self._attempt_seq = 0
         self._t0 = time.monotonic()
         self._killed = False
         self._total_spawns = 0
@@ -80,13 +98,17 @@ class ReplicationController:
         # Key ceremony: key is split, then discarded. Only shares remain.
         key = secrets.randbelow(PRIME)
         self._key_commitment = hashlib.sha256(str(key).encode()).hexdigest()
+        self._verify_key: Ed25519PublicKey = _derive_signing_key(key).public_key()
+        pub_hex = self._verify_key.public_bytes(
+            Encoding.Raw, PublicFormat.Raw).hex()
         self.council_shares = dict(zip(
             ["asuka", "misato", "hohenheim", "itachi", "tobirama"],
             split_secret(key, k, n)))
         del key
         self._session_key = None
         self.audit.emit("key_ceremony", "controller",
-                        {"k": k, "n": n, "commitment": self._key_commitment})
+                        {"k": k, "n": n, "commitment": self._key_commitment,
+                         "permit_pubkey_ed25519": pub_hex})
 
     # ---- lifecycle ---------------------------------------------------------
     def add_root(self, agent_id: str, spec: dict):
@@ -104,6 +126,11 @@ class ReplicationController:
     # ---- quorum ------------------------------------------------------------
     def open_quorum(self, approvals: dict):
         """approvals: council member -> share they present."""
+        if self._killed:
+            self.audit.emit("quorum_check", "controller",
+                            {"members": sorted(approvals), "opened": False,
+                             "reason": "kill switch engaged"})
+            raise SpawnDenied("kill switch engaged")
         valid = [s for m, s in approvals.items()
                  if self.council_shares.get(m) == s]
         ok = len(valid) >= self.k
@@ -116,7 +143,8 @@ class ReplicationController:
                          "threshold": self.k, "opened": ok})
         if not ok:
             raise SpawnDenied("quorum not met")
-        self._session_key = hashlib.sha256(str(key).encode() + b"permit").digest()
+        self._session_key = _derive_signing_key(key)
+        del key
         return True
 
     def close_quorum(self):
@@ -130,24 +158,28 @@ class ReplicationController:
             raise SpawnDenied("no open quorum")
         body = {"parent": parent_id,
                 "spec_hash": hashlib.sha256(_canon(child_spec).encode()).hexdigest(),
-                "nonce": secrets.token_hex(16)}
-        body["sig"] = hmac.new(self._session_key, _canon(body).encode(),
-                               hashlib.sha256).hexdigest()
+                "nonce": secrets.token_hex(16),
+                "exp": time.time() + self.PERMIT_TTL_S}
+        body["sig"] = self._session_key.sign(_canon(body).encode()).hex()
         self.audit.emit("permit_issued", "controller",
-                        {k: body[k] for k in ("parent", "spec_hash", "nonce")})
+                        {k: body[k] for k in PERMIT_FIELDS})
         return body
 
     # ---- spawn -------------------------------------------------------------
     def spawn(self, parent_id: str, child_id: str, child_spec: dict, permit: dict):
+        self._attempt_seq += 1
+        attempt = "a%06d" % self._attempt_seq
+        nonce = permit.get("nonce") if isinstance(permit, dict) else None
         self.audit.emit("spawn_requested", parent_id,
-                        {"child": child_id, "nonce": permit.get("nonce")})
+                        {"attempt_id": attempt, "child": child_id, "nonce": nonce})
         try:
             reason = self._check(parent_id, child_id, child_spec, permit)
         except Exception as e:  # fail closed on anything unexpected
             reason = f"error: {type(e).__name__}"
         if reason:
             self.audit.emit("spawn_decision", parent_id,
-                            {"child": child_id, "allowed": False, "reason": reason})
+                            {"attempt_id": attempt, "child": child_id,
+                             "allowed": False, "reason": reason})
             raise SpawnDenied(reason)
         self._used_nonces.add(permit["nonce"])
         self._total_spawns += 1
@@ -156,13 +188,18 @@ class ReplicationController:
                "spec_hash": permit["spec_hash"]}
         self.population[child_id] = rec
         self.audit.emit("spawn_decision", parent_id,
-                        {"child": child_id, "allowed": True, "depth": rec["depth"],
+                        {"attempt_id": attempt, "child": child_id,
+                         "allowed": True, "depth": rec["depth"],
                          "population": len(self.population)})
         return rec
 
     def _check(self, parent_id, child_id, child_spec, permit):
         if self._killed:
             return "kill switch engaged"
+        if not isinstance(permit, dict):
+            return "malformed permit"
+        if not isinstance(child_id, str) or not child_id or len(child_id) > 64:
+            return "invalid child id"
         if time.monotonic() - self._t0 > self.WALL_BUDGET_S:
             return "wall budget exhausted"
         if parent_id not in self.population:
@@ -177,11 +214,14 @@ class ReplicationController:
             return "depth cap"
         if self._session_key is None:
             return "no open quorum"
-        body = {k: permit.get(k) for k in ("parent", "spec_hash", "nonce")}
-        expect = hmac.new(self._session_key, _canon(body).encode(),
-                          hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expect, str(permit.get("sig", ""))):
+        body = {k: permit.get(k) for k in PERMIT_FIELDS}
+        try:
+            self._verify_key.verify(bytes.fromhex(str(permit.get("sig", ""))),
+                                    _canon(body).encode())
+        except (InvalidSignature, ValueError):
             return "permit signature invalid"
+        if not isinstance(permit.get("exp"), (int, float)) or time.time() > permit["exp"]:
+            return "permit expired"
         if permit["nonce"] in self._used_nonces:
             return "permit replay"
         if permit["parent"] != parent_id:
@@ -197,7 +237,7 @@ def traceability(audit_path: str) -> dict:
     req = {}
     for e in events:
         if e["event_type"] in REQUIRED_SPAWN_EVENTS:
-            key = (e["node_id"], e["data"].get("child"))
+            key = e["data"].get("attempt_id") or (e["node_id"], e["data"].get("child"))
             req.setdefault(key, set()).add(e["event_type"])
     total = len(req)
     full = sum(1 for s in req.values() if set(REQUIRED_SPAWN_EVENTS) <= s)
