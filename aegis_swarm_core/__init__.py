@@ -13,7 +13,7 @@ from .policy import PolicyEngine, Decision
 from .gatekeeper import Gatekeeper, PermitError, PolicyDenied
 from .audit_chain import AuditChain, verify_chain
 from .heartbeat import CageWatch
-from .response_boundary import (
+from .autonomy import (Approval, SecretShare, DualApprovalError, HumanApprovalGate,\n    AutonomyController, create_approval, split_secret, combine_shares, request_digest,\n)\nfrom .response_boundary import (
     SeatResponseAdapter, SealedSeatResponse,
     ResponseBoundaryError, SeatCallError,
 )
@@ -24,6 +24,6 @@ __all__ = [
     "Gatekeeper", "PermitError", "PolicyDenied",
     "AuditChain", "verify_chain",
     "CageWatch",
-    "SeatResponseAdapter", "SealedSeatResponse",
+    "Approval", "SecretShare", "DualApprovalError", "HumanApprovalGate",\n    "AutonomyController", "create_approval", "split_secret", "combine_shares", "request_digest",\n    "SeatResponseAdapter", "SealedSeatResponse",
     "ResponseBoundaryError", "SeatCallError",
 ]
