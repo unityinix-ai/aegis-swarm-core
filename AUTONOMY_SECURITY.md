@@ -4,7 +4,7 @@
 Reference implementation on branch security/dual-control-autonomy. This is not a production deployment or merged release.
 
 ## Autonomy model
-Routine actions remain autonomous only within each registered immutable IntentContract and the existing Gatekeeper authorize/execute path. AutonomyController adds a second approval layer for protected operations: policy/contract changes, privilege grants, production deployment, audit-history deletion, root-secret recovery or rotation, safety disablement, and autonomy resumption.
+Routine actions remain autonomous only within each registered immutable IntentContract and the existing Gatekeeper authorize/execute path. SwarmNode now accepts an AutonomyController and routes actions through it when supplied; without one, the node refuses any action on the protected-action list rather than silently bypassing dual control. AutonomyController adds a second approval layer for protected operations: policy/contract changes, privilege grants, production deployment, audit-history deletion, root-secret recovery or rotation, safety disablement, and autonomy resumption.
 
 An emergency stop blocks all actions except resume_autonomy. Resumption is itself protected and requires two approvals. The stop is immediate in this process; production must persist halt state and enforce it at the external execution boundary.
 
@@ -30,10 +30,10 @@ Approval verification, emergency stop, halt rejection, and resumption are emitte
 - Define break-glass procedures; emergency stop must never depend on swarm approval.
 
 ## Tests
-tests/test_autonomy.py covers Shamir reconstruction, 3-of-5 threshold reconstruction, routine autonomy, dual approval, distinct holders, replay rejection, request binding, invalid signatures, emergency stop, and dual-approved resumption.
+tests/test_autonomy.py covers Shamir reconstruction, 3-of-5 threshold reconstruction, routine autonomy, dual approval, distinct holders, replay rejection, request binding, invalid signatures, emergency stop, dual-approved resumption, and SwarmNode protected-action refusal.
 
 Run:
 python3 -m unittest tests.test_autonomy -v
 python3 run_tests.py
 
-The existing repository baseline reports 55 tests; this feature adds 10 tests. CI must confirm the combined total and compatibility before merge.
+The existing repository baseline reports 55 tests; this feature adds 12 tests. CI must confirm the combined total and compatibility before merge.
