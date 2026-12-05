@@ -127,7 +127,7 @@ class SwarmNode:
         self.autonomy_controller = autonomy_controller
         self.contract_hash = gatekeeper.register(_build_contract(key, self.spec))
 
-    def act(self, action: str, tool: str, target: str, params: dict):
+    def act(self, action: str, tool: str, target: str, params: dict, approvals=None):
         """The ONLY way this node acts: authorize, then execute."""
         request = {
             "agent_id": self.node_id,
@@ -137,7 +137,7 @@ class SwarmNode:
             "params": params,
         }
         if self.autonomy_controller is not None:
-            return self.autonomy_controller.execute(request, handler_for(action))
+            return self.autonomy_controller.execute(request, handler_for(action), approvals=approvals)
         if action in DEFAULT_PROTECTED_ACTIONS:
             raise DualApprovalError(
                 "protected action refused: inject AutonomyController with two-human approval"
