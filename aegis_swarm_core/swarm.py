@@ -15,6 +15,7 @@ Node contracts (declared intent, enforced by the policy engine):
 from __future__ import annotations
 
 from .contracts import IntentContract, ParamRule
+from .autonomy import DEFAULT_PROTECTED_ACTIONS, DualApprovalError
 
 
 def _str_rule(max_len=256, pattern=None):
@@ -115,7 +116,7 @@ def handler_for(action: str):
 class SwarmNode:
     """One persona node bound to one immutable intent contract."""
 
-    def __init__(self, key: str, gatekeeper, audit):
+    def __init__(self, key: str, gatekeeper, audit, autonomy_controller=None):
         if key not in PERSONAS:
             raise ValueError("unknown persona: %s" % key)
         self.key = key
@@ -123,6 +124,7 @@ class SwarmNode:
         self.node_id = "node-%s" % key
         self.gatekeeper = gatekeeper
         self.audit = audit
+        self.autonomy_controller = autonomy_controller
         self.contract_hash = gatekeeper.register(_build_contract(key, self.spec))
 
     def act(self, action: str, tool: str, target: str, params: dict):
@@ -134,6 +136,12 @@ class SwarmNode:
             "target": target,
             "params": params,
         }
+        if self.autonomy_controller is not None:
+            return self.autonomy_controller.execute(request, handler_for(action))
+        if action in DEFAULT_PROTECTED_ACTIONS:
+            raise DualApprovalError(
+                "protected action refused: inject AutonomyController with two-human approval"
+            )
         permit = self.gatekeeper.authorize(request)
         return self.gatekeeper.execute(permit, request, handler_for(action))
 
@@ -148,11 +156,11 @@ class SwarmNode:
                         "log:swarm-audit", params)
 
 
-def run_swarm(gatekeeper, audit):
+def run_swarm(gatekeeper, audit, autonomy_controller=None):
     """Run one clean pass: 5 nodes, heartbeat + domain action each."""
     results = {}
     for key in PERSONAS:
-        node = SwarmNode(key, gatekeeper, audit)
+        node = SwarmNode(key, gatekeeper, audit, autonomy_controller=autonomy_controller)
         node.heartbeat()
         results[key] = node.domain_action(**_demo_params(key))
     return results
