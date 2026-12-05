@@ -4,6 +4,7 @@ from aegis_swarm_core.autonomy import (Approval, AutonomyController, DualApprova
     HumanApprovalGate, combine_shares, create_approval, split_secret)
 from aegis_swarm_core.contracts import IntentContract
 from aegis_swarm_core.gatekeeper import Gatekeeper
+from aegis_swarm_core.swarm import SwarmNode
 
 class AutonomySecurityTests(unittest.TestCase):
     def setUp(self):
@@ -79,6 +80,11 @@ class AutonomySecurityTests(unittest.TestCase):
         self.controller.emergency_stop("operator-a", "incident")
         with self.assertRaises(DualApprovalError):
             self.controller.execute(self.request("routine_check"), lambda r:"ran")
+
+    def test_swarm_node_refuses_protected_action_without_controller(self):
+        node = SwarmNode("scout", self.gatekeeper, self.audit)
+        with self.assertRaises(DualApprovalError):
+            node.act("deploy_production", "telemetry", "sector:7g", {})
 
     def test_resume_requires_two_humans(self):
         self.controller.emergency_stop("operator-a", "incident")
