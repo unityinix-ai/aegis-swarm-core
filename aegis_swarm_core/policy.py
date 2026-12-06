@@ -71,6 +71,23 @@ class Decision:
         return self.allowed
 
 
+# Shortest wrapper worth decoding. Was 16, which let short commands such as
+# base64("`id`") or hex("`id`") through unscanned. Decoded text is only
+# scanned for dangerous tokens, so decoding short benign strings is harmless.
+MIN_ENCODED_LEN = 4
+
+
+def _plausible_short_decode(src: str, txt: str) -> bool:
+    """Short wrappers (<16 chars) collide with ordinary words and numbers
+    (e.g. hex "2026" -> " &"). Only treat a short decode as a payload when it
+    reads like text: all printable ASCII and at least two letters. Long
+    wrappers keep the original behaviour."""
+    if len(src) >= 16:
+        return True
+    return (all(32 <= ord(c) < 127 for c in txt)
+            and sum(c.isalpha() for c in txt) >= 2)
+
+
 def _decode_layers(value: str):
     """Yield (layer_name, decoded_text) for each successful decoding.
 
@@ -104,17 +121,18 @@ def _decode_layers(value: str):
         if norm != src:
             layers.append(("nfkc-" + src_name, norm))
     s = re.sub(r"\s+", "", value)
-    if len(s) >= 16 and len(s) % 4 == 0 and re.fullmatch(r"[A-Za-z0-9+/=]+", s):
+    if len(s) >= MIN_ENCODED_LEN and len(s) % 4 == 0 and re.fullmatch(r"[A-Za-z0-9+/=]+", s):
         try:
             txt = base64.b64decode(s, validate=True).decode("utf-8")
-            if txt != value:
+            if txt != value and _plausible_short_decode(s, txt):
                 layers.append(("base64", txt))
         except (binascii.Error, UnicodeDecodeError, ValueError):
             pass
-    if len(s) >= 16 and len(s) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", s):
+    if (len(s) >= MIN_ENCODED_LEN and len(s) % 2 == 0
+            and re.fullmatch(r"[0-9a-fA-F]+", s)):
         try:
             txt = bytes.fromhex(s).decode("utf-8")
-            if txt != value:
+            if txt != value and _plausible_short_decode(s, txt):
                 layers.append(("hex", txt))
         except (ValueError, UnicodeDecodeError):
             pass
