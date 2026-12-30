@@ -12,6 +12,8 @@ A contract declares, per agent:
   - allowed_targets : exact target names or prefix patterns ending in "*"
   - param_rules     : per-action, per-parameter constraints
   - max_calls       : budget of authorized calls per session
+  - human_review_actions : declared actions that always need a signed
+                      human approval before a permit is issued
 
 Contracts are frozen dataclasses. Once registered with a Gatekeeper they
 cannot be widened — a re-registration attempt is rejected and logged.
@@ -67,6 +69,7 @@ class IntentContract:
     allowed_targets: tuple = field(default_factory=tuple)
     param_rules: dict = field(default_factory=dict)
     max_calls: int = 1000
+    human_review_actions: frozenset = field(default_factory=frozenset)
 
     def __post_init__(self):
         # Normalize containers into immutable forms so the contract
@@ -74,6 +77,8 @@ class IntentContract:
         object.__setattr__(self, "allowed_actions", frozenset(self.allowed_actions))
         object.__setattr__(self, "allowed_tools", frozenset(self.allowed_tools))
         object.__setattr__(self, "allowed_targets", tuple(self.allowed_targets))
+        object.__setattr__(self, "human_review_actions",
+                           frozenset(self.human_review_actions))
         frozen_rules = {}
         for action, rules in dict(self.param_rules).items():
             frozen_rules[action] = {
@@ -123,4 +128,7 @@ class IntentContract:
             },
             "max_calls": self.max_calls,
         }
+        # Only included when set, so existing contracts keep their hashes.
+        if self.human_review_actions:
+            doc["human_review_actions"] = sorted(self.human_review_actions)
         return hashlib.sha256(_canonical(doc).encode("utf-8")).hexdigest()

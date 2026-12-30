@@ -10,6 +10,14 @@ Architecture:
   3. execute(permit, request, handler) — verifies the permit, then and
      only then invokes the handler.
 
+Human escalation (see escalation.py): when a human approver's public key
+is configured, a request denied ONLY by tripwires (R5-R8), or a request
+for an action the contract lists in human_review_actions, raises
+EscalationRequired (a PolicyDenied, so it still fails closed) carrying a
+ticket. resolve(ticket_id, ruling) turns a valid, Ed25519-signed human
+approval into a permit. Boundary denials (R1-R4, NO_CONTRACT, call budget)
+are never escalated.
+
 A permit binds agent_id + the canonical hash of the exact request +
 a one-time nonce, signed with a per-session secret that never leaves
 this object. Forgery, replay, cross-agent reuse, and action substitution
@@ -31,6 +39,10 @@ import secrets
 import time
 
 from .policy import PolicyEngine, Decision
+from .escalation import (
+    APPROVAL_TTL_SECONDS, ESCALATABLE_RULES, REASON_HUMAN_REVIEW,
+    REASON_TRIPWIRE, EscalationError, EscalationQueue, verify_ruling,
+)
 
 PERMIT_TTL_SECONDS = 300
 
@@ -56,9 +68,20 @@ class PolicyDenied(Exception):
         super().__init__("policy denied: %s" % rules)
 
 
+class EscalationRequired(PolicyDenied):
+    """Denied for now; a human may rule on it. Carries the ticket summary."""
+
+    def __init__(self, decision: Decision, ticket: dict):
+        super().__init__(decision)
+        self.ticket = ticket
+
+
 class Gatekeeper:
-    def __init__(self, audit):
+    def __init__(self, audit, approver_public_key=None):
         self._secret = secrets.token_bytes(32)
+        self._approver_pk = approver_public_key
+        self._escalations = EscalationQueue()
+        self._used_ruling_nonces = set()
         self._engine = PolicyEngine()
         self._contracts = {}
         self._used_nonces = set()
@@ -123,7 +146,31 @@ class Gatekeeper:
                 {"action": request.get("action"),
                  "violations": decision.violations},
             )
+            if self._approver_pk is not None and all(
+                    rule in ESCALATABLE_RULES for rule, _ in decision.violations):
+                self._escalate(agent_id, request, REASON_TRIPWIRE, decision)
             raise PolicyDenied(decision)
+        if (self._approver_pk is not None
+                and request.get("action") in contract.human_review_actions):
+            self._escalate(agent_id, request, REASON_HUMAN_REVIEW, Decision(
+                allowed=False,
+                violations=[("HUMAN_REVIEW_REQUIRED",
+                             "action %r requires human approval"
+                             % request.get("action"))],
+            ))
+        elif request.get("action") in contract.human_review_actions:
+            # Declared as human-only but nobody can approve: fail closed.
+            decision = Decision(allowed=False, violations=[(
+                "HUMAN_REVIEW_UNAVAILABLE",
+                "action %r requires human approval and no approver is configured"
+                % request.get("action"))])
+            self.audit.emit("action_rejected", agent_id,
+                            {"action": request.get("action"),
+                             "violations": decision.violations})
+            raise PolicyDenied(decision)
+        return self._issue_permit(agent_id, request)
+
+    def _issue_permit(self, agent_id: str, request: dict) -> dict:
         permit = {
             "agent_id": agent_id,
             "action_hash": _action_hash(request),
@@ -141,6 +188,101 @@ class Gatekeeper:
              "nonce": permit["nonce"]},
         )
         return permit
+
+    # -- human escalation -----------------------------------------------
+    def _escalate(self, agent_id, request, reason, decision):
+        ticket = self._escalations.open(
+            agent_id, _action_hash(request), reason, decision.violations)
+        summary = ticket.summary()
+        self.audit.emit("escalation_opened", agent_id,
+                        {"ticket_id": ticket.ticket_id,
+                         "action": request.get("action"),
+                         "action_hash": ticket.action_hash,
+                         "reason": reason,
+                         "violations": decision.violations})
+        raise EscalationRequired(decision, summary)
+
+    def pending_escalations(self) -> list:
+        """Tickets awaiting a human ruling (expired ones are dropped)."""
+        return self._escalations.pending()
+
+    def resolve(self, ticket_id: str, ruling: dict, request: dict):
+        """Apply a signed human ruling.
+
+        Returns a permit on a valid approval, None on a valid rejection.
+        Raises EscalationError for anything forged, mismatched, late,
+        reused, or unknown. The request must be the exact one escalated,
+        and the contract boundary (R1-R4) and call budget are re-checked.
+        """
+        if self._approver_pk is None:
+            raise EscalationError("no approver configured")
+        ticket = self._escalations.get(ticket_id)
+        agent_id = request.get("agent_id", "?")
+
+        def fail(reason):
+            self.audit.emit("escalation_ruling_rejected", "gatekeeper",
+                            {"ticket_id": ticket_id, "agent_id": agent_id,
+                             "reason": reason})
+            raise EscalationError(reason)
+
+        if ticket is None:
+            fail("unknown ticket")
+        if ticket.status != "pending":
+            fail("ticket already %s" % ticket.status)
+        if ticket.expired():
+            ticket.status = "expired"
+            self.audit.emit("escalation_expired", ticket.agent_id,
+                            {"ticket_id": ticket_id})
+            fail("ticket expired unanswered; request stays denied")
+        try:
+            body = verify_ruling(ruling, self._approver_pk)
+        except EscalationError as e:
+            fail(str(e))
+        if body.get("nonce") in self._used_ruling_nonces:
+            fail("ruling already used — replay rejected")
+        if (body.get("ticket_id") != ticket_id
+                or body.get("agent_id") != ticket.agent_id
+                or body.get("action_hash") != ticket.action_hash):
+            fail("ruling is bound to a different ticket or request")
+        if (agent_id != ticket.agent_id
+                or _action_hash(request) != ticket.action_hash):
+            fail("request differs from the one escalated")
+        try:
+            age = time.time() - float(body.get("signed_at", 0))
+        except (TypeError, ValueError):
+            fail("ruling has invalid signed_at")
+        if age > APPROVAL_TTL_SECONDS or age < -60:
+            fail("ruling expired")
+        self._used_ruling_nonces.add(body["nonce"])
+
+        if body["decision"] == "reject":
+            ticket.status = "rejected"
+            self.audit.emit("escalation_rejected", ticket.agent_id,
+                            {"ticket_id": ticket_id,
+                             "approver_id": body.get("approver_id"),
+                             "note": body.get("note", "")})
+            return None
+
+        # Approve: the boundary is re-checked. A human can clear a tripwire
+        # or a review hold, never a boundary violation or the budget.
+        contract = self._contracts.get(ticket.agent_id)
+        if contract is None:
+            fail("contract no longer registered")
+        decision = self._engine.evaluate(contract, request)
+        hard = [v for v in decision.violations if v[0] not in ESCALATABLE_RULES]
+        if hard:
+            fail("boundary violation cannot be approved: %s"
+                 % ", ".join(r for r, _ in hard))
+        if self._call_counts.get(ticket.agent_id, 0) >= contract.max_calls:
+            fail("call budget exceeded")
+        ticket.status = "approved"
+        self.audit.emit("escalation_approved", ticket.agent_id,
+                        {"ticket_id": ticket_id,
+                         "approver_id": body.get("approver_id"),
+                         "action_hash": ticket.action_hash,
+                         "overridden": [r for r, _ in decision.violations],
+                         "note": body.get("note", "")})
+        return self._issue_permit(ticket.agent_id, request)
 
     # -- execution ------------------------------------------------------
     def execute(self, permit: dict, request: dict, handler):
